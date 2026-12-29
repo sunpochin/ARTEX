@@ -466,6 +466,9 @@ func extractDeclaredSignalTargets(grants []db.ScopeEgress, scopeRows []db.TaskSc
 		}
 	}
 	for _, g := range grants {
+		if g.Port != nil {
+			continue
+		}
 		switch g.Kind {
 		case "domain":
 			add(g.Value, true)
@@ -474,8 +477,9 @@ func extractDeclaredSignalTargets(grants []db.ScopeEgress, scopeRows []db.TaskSc
 		}
 	}
 	for _, row := range scopeRows {
-		// Never promote target-derived auto-scope rows into planner traffic scans.
-		if strings.EqualFold(strings.TrimSpace(row.Source), "auto") {
+		// Never promote target-derived auto-scope rows or port-scoped rows into
+		// host-wide planner traffic scans.
+		if strings.EqualFold(strings.TrimSpace(row.Source), "auto") || row.Port != nil {
 			continue
 		}
 		switch row.Kind {

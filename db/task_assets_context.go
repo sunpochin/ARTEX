@@ -1,6 +1,9 @@
 package db
 
-import "strconv"
+import (
+	"database/sql"
+	"strconv"
+)
 
 // directTaskContextCTE is the current task plus exactly its explicitly related
 // source tasks. It is deliberately non-recursive.
@@ -76,11 +79,13 @@ const ipScopeAssetBelongsToContext = `(
 // Match all scoped networks in one pass, even without the optional GiST
 // index. OFFSET 0 keeps the correlated shared-IP checks outside the subquery
 // so PostgreSQL runs them only for matching addresses.
+// Exclude port-restricted rows here so coverage does not count unrelated ports
+// on the same host until service/endpoint port matching lands in a follow-up.
 const contextIPMatch = `FROM (
     SELECT * FROM assets
-    WHERE EXISTS (SELECT 1 FROM scope_rows WHERE kind IN ('ip','cidr'))
+    WHERE EXISTS (SELECT 1 FROM scope_rows WHERE kind IN ('ip','cidr') AND port IS NULL)
       AND ip IS NOT NULL
-      AND try_inet(ip) <<= ANY(ARRAY(SELECT net::inet FROM scope_rows WHERE kind IN ('ip','cidr')))
+      AND try_inet(ip) <<= ANY(ARRAY(SELECT net::inet FROM scope_rows WHERE kind IN ('ip','cidr') AND port IS NULL))
     OFFSET 0
   ) a
   WHERE ` + ipScopeAssetBelongsToContext
@@ -215,7 +220,7 @@ target AS (
 func (s *AssetStore) ListTaskScopeWithSources(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
 SELECT ts.id, ts.task_id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.port, ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
        COALESCE(ts.approved_by_operator,false)
 FROM task_scope ts
 JOIN context_tasks ctx ON ctx.task_id=ts.task_id
@@ -229,11 +234,16 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 	for rows.Next() {
 		var scope TaskScope
 		var companyID int64
-		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason, &scope.Expanded, &scope.ApprovedByOperator); err != nil {
+		var port sql.NullInt64
+		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &port, &scope.Source, &scope.Reason, &scope.Expanded, &scope.ApprovedByOperator); err != nil {
 			return nil, err
 		}
 		if companyID > 0 {
 			scope.CompanyID = &companyID
+		}
+		if port.Valid && port.Int64 >= 1 && port.Int64 <= 65535 {
+			p := int(port.Int64)
+			scope.Port = &p
 		}
 		out = append(out, scope)
 	}

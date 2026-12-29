@@ -31,8 +31,8 @@ func (c *exactHostConn) QueryContext(_ context.Context, query string, _ []driver
 		return &exactHostRows{cols: []string{"kind", "value"}}, nil
 	case strings.Contains(query, "SELECT CASE WHEN kind"):
 		return &exactHostRows{
-			cols: []string{"kind", "value"},
-			rows: [][]driver.Value{{"exact_host", "API.Example.COM."}},
+			cols: []string{"kind", "value", "port"},
+			rows: [][]driver.Value{{"exact_host", "API.Example.COM.", nil}},
 		}, nil
 	case strings.Contains(query, "SELECT kind, COALESCE(domain,'')"):
 		return &exactHostRows{

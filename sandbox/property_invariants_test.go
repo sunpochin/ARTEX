@@ -163,13 +163,22 @@ func TestPropertyValidateInvariants(t *testing.T) {
 			b[i] = ascii[rng.IntN(len(ascii))]
 		}
 		s := string(b)
-		_, got := canonScopeDomain(s)
-		want := len(s) <= 253 && scopeDomainRE.MatchString(s)
+		canon, got := canonScopeDomain(s)
+		want := false
+		if strings.TrimSpace(s) == s && len(s) > 0 && len(s) <= 261 {
+			if host, port, exact, err := SplitScopeDomainPort(s); err == nil && len(host) <= 253 {
+				if port > 0 || exact {
+					want = scopeDomainRE.MatchString(host) && !strings.HasPrefix(host, "*.")
+				} else {
+					want = len(s) <= 253 && scopeDomainRE.MatchString(s)
+				}
+			}
+		}
 		if got != want {
 			t.Fatalf("canonScopeDomain(%q) = %v, want regex=%v", s, got, want)
 		}
-		if got && (strings.ContainsAny(s, ", \t\r\n\x00%")) {
-			t.Fatalf("accepted unsafe scope domain %q", s)
+		if got && (strings.ContainsAny(canon, ", \t\r\n\x00%")) {
+			t.Fatalf("accepted unsafe scope domain %q -> %q", s, canon)
 		}
 	}
 

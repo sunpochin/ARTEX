@@ -13,8 +13,9 @@ type egressExecer interface {
 
 // ScopeEgress is one materialized egress entry an operator approval granted.
 type ScopeEgress struct {
-	Kind  string `json:"kind"` // domain|cidr
+	Kind  string `json:"kind"` // domain|cidr|exact_host
 	Value string `json:"value"`
+	Port  *int   `json:"port,omitempty"`
 }
 
 // snapshotCompanyEgressSQL freezes the domains and CIDRs a company grant covers
@@ -105,11 +106,14 @@ func (d *DB) TaskEgressGrantsContext(ctx context.Context, taskID int64) ([]Scope
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	seenDom := map[string]bool{}
-	seenExact := map[string]bool{}
-	seenCIDR := map[string]bool{}
+	type grantKey struct {
+		kind  string
+		value string
+		port  int
+	}
+	seen := map[grantKey]bool{}
 	var out []ScopeEgress
-	add := func(kind, value string) {
+	add := func(kind, value string, port *int) {
 		if kind == "domain" || kind == "exact_host" {
 			value = strings.ToLower(strings.TrimSpace(value))
 			value = strings.TrimPrefix(value, "*.")
@@ -121,19 +125,22 @@ func (d *DB) TaskEgressGrantsContext(ctx context.Context, taskID int64) ([]Scope
 		if value == "" {
 			return
 		}
-		seen := seenCIDR
-		switch kind {
-		case "domain":
-			seen = seenDom
-		case "exact_host":
-			seen = seenExact
+		p := 0
+		if port != nil {
+			p = *port
 		}
-		if !seen[value] {
-			seen[value] = true
-			out = append(out, ScopeEgress{Kind: kind, Value: value})
+		k := grantKey{kind: kind, value: value, port: p}
+		if !seen[k] {
+			seen[k] = true
+			var portCopy *int
+			if p > 0 {
+				v := p
+				portCopy = &v
+			}
+			out = append(out, ScopeEgress{Kind: kind, Value: value, Port: portCopy})
 		}
 	}
-	rows, err := d.QueryContext(ctx, `SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0) FROM task_scope WHERE task_id=$1 AND approved_by_operator=true AND COALESCE(expanded,false)=false`, taskID)
+	rows, err := d.QueryContext(ctx, `SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0), port FROM task_scope WHERE task_id=$1 AND approved_by_operator=true AND COALESCE(expanded,false)=false`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -142,8 +149,18 @@ func (d *DB) TaskEgressGrantsContext(ctx context.Context, taskID int64) ([]Scope
 	for rows.Next() {
 		var kind, dom, netStr, val string
 		var compID int64
-		if rows.Scan(&kind, &dom, &netStr, &val, &compID) != nil {
+		var port sql.NullInt64
+		if rows.Scan(&kind, &dom, &netStr, &val, &compID, &port) != nil {
 			continue
+		}
+		var portPtr *int
+		if port.Valid {
+			if port.Int64 < 1 || port.Int64 > 65535 {
+				// Fail closed on out-of-range stored ports rather than widening to all ports.
+				continue
+			}
+			p := int(port.Int64)
+			portPtr = &p
 		}
 		switch kind {
 		case "company":
@@ -153,21 +170,21 @@ func (d *DB) TaskEgressGrantsContext(ctx context.Context, taskID int64) ([]Scope
 			}
 		case "domain", "root_domain", "subdomain":
 			if dom != "" {
-				add("domain", dom)
+				add("domain", dom, portPtr)
 			} else {
-				add("domain", val)
+				add("domain", val, portPtr)
 			}
 		case "exact_host":
 			if dom != "" {
-				add("exact_host", dom)
+				add("exact_host", dom, portPtr)
 			} else {
-				add("exact_host", val)
+				add("exact_host", val, portPtr)
 			}
 		case "cidr", "ip", "ip_range":
 			if netStr != "" {
-				add("cidr", netStr)
+				add("cidr", netStr, portPtr)
 			} else {
-				add("cidr", val)
+				add("cidr", val, portPtr)
 			}
 		}
 	}
@@ -182,7 +199,7 @@ func (d *DB) TaskEgressGrantsContext(ctx context.Context, taskID int64) ([]Scope
 			return nil, err
 		}
 		for _, e := range entries {
-			add(e.Kind, e.Value)
+			add(e.Kind, e.Value, e.Port)
 		}
 	}
 	return out, nil

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"net/netip"
 	"path"
 	"regexp"
 	"strings"
@@ -317,39 +316,28 @@ func joinedLen(entries []string) int {
 }
 
 func canonScopeDomain(d string) (string, bool) {
-	if len(d) == 0 || len(d) > 254 {
+	// Reject leading/trailing whitespace so comma-joined proxy env stays strict.
+	if len(d) == 0 || len(d) > 261 || strings.TrimSpace(d) != d || strings.HasPrefix(d, ".") {
 		return d, false
 	}
-	s := d
-	// "=" marks one exact host. The marker stays in the returned value so the
-	// egress policy does not treat the name as a suffix.
-	if strings.HasPrefix(s, "=") {
-		s = s[1:]
-		if s == "" || len(s) > 253 || strings.Contains(s, "=") || strings.HasPrefix(s, "*.") {
-			return d, false
-		}
-	} else if len(d) > 253 {
-		return d, false
-	}
-	if strings.HasPrefix(s, "*.") {
-		s = s[2:]
-	}
-	if len(s) == 0 {
-		return d, false
-	}
-	if s[len(s)-1] == '.' {
-		s = s[:len(s)-1]
-	}
-	if len(s) == 0 {
+	hasPort := strings.IndexByte(d, ':') >= 0
+	s, port, exact, err := SplitScopeDomainPort(d)
+	if err != nil || len(s) == 0 || len(s) > 253 {
 		return d, false
 	}
 	labelLen := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 0x80 {
-			// s has no "=" marker. The regex rejects the marker, so the check
-			// uses the hostname and the returned value keeps the marker.
-			return d, scopeDomainRE.MatchString(s)
+			// s has no "=" marker or ":port". The regex rejects both, so the
+			// check validates the hostname and the returned value keeps them.
+			if !scopeDomainRE.MatchString(s) {
+				return d, false
+			}
+			if hasPort {
+				return FormatScopeDomainPort(s, port, exact), true
+			}
+			return d, true
 		}
 		if c == '.' {
 			if labelLen == 0 {
@@ -363,28 +351,24 @@ func canonScopeDomain(d string) (string, bool) {
 		}
 		labelLen++
 	}
-	return d, labelLen > 0
+	if labelLen == 0 {
+		return d, false
+	}
+	if hasPort {
+		return FormatScopeDomainPort(s, port, exact), true
+	}
+	return d, true
 }
 
-// canonScopeCIDR returns a prefix or address in canonical form. An address with
-// a zone is refused (the zone may hold any text, commas included), and an
-// IPv4-mapped IPv6 entry becomes the IPv4 range it maps.
+// canonScopeCIDR returns a prefix, address, or port-scoped IP/CIDR in
+// canonical form. Zones, malformed ports, and unbracketed IPv6:port forms are
+// refused so invalid entries are dropped whole and never widened to all ports.
 func canonScopeCIDR(c string) (string, bool) {
-	if strings.IndexByte(c, '/') >= 0 {
-		p, err := netip.ParsePrefix(c)
-		if err != nil {
-			return "", false
-		}
-		if p.Addr().Is4In6() && p.Bits() >= 96 {
-			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
-		}
-		return p.Masked().String(), true
-	}
-	a, err := netip.ParseAddr(c)
-	if err != nil || a.Zone() != "" {
+	pfx, port, _, err := ParseScopeCIDRPort(c)
+	if err != nil {
 		return "", false
 	}
-	return a.Unmap().String(), true
+	return FormatScopeCIDRPort(pfx, port), true
 }
 
 // validateCapture accepts a capture CA made only of CA certificates, so the

@@ -36,14 +36,32 @@ func (s *Server) taskEgressDenials(taskID int64) []agent.EgressDeniedHost {
 	var grants []db.ScopeEgress
 	if info, err := taskSandboxRunInfoChecked(s.m.pg, s.m.dir, id); err == nil {
 		for _, d := range info.ScopeDomains {
-			if host, ok := strings.CutPrefix(d, "="); ok && host != "" {
-				grants = append(grants, db.ScopeEgress{Kind: "exact_host", Value: host})
+			host, port, exact, perr := sandbox.SplitScopeDomainPort(d)
+			if perr != nil || host == "" {
 				continue
 			}
-			grants = append(grants, db.ScopeEgress{Kind: "domain", Value: d})
+			var portPtr *int
+			if port > 0 {
+				p := port
+				portPtr = &p
+			}
+			kind := "domain"
+			if exact {
+				kind = "exact_host"
+			}
+			grants = append(grants, db.ScopeEgress{Kind: kind, Value: host, Port: portPtr})
 		}
 		for _, c := range info.ScopeCIDRs {
-			grants = append(grants, db.ScopeEgress{Kind: "cidr", Value: c})
+			pfx, port, _, perr := sandbox.ParseScopeCIDRPort(strings.TrimSpace(c))
+			if perr != nil {
+				continue
+			}
+			var portPtr *int
+			if port > 0 {
+				p := port
+				portPtr = &p
+			}
+			grants = append(grants, db.ScopeEgress{Kind: "cidr", Value: pfx.String(), Port: portPtr})
 		}
 	}
 	return egressDenials(entries, grants)
@@ -54,6 +72,7 @@ func (s *Server) taskEgressDenials(taskID int64) []agent.EgressDeniedHost {
 func egressDenials(entries []sandbox.EgressLogEntry, grants []db.ScopeEgress) []agent.EgressDeniedHost {
 	type last struct {
 		decision, ts string
+		port         int
 	}
 	latest := map[string]last{}
 	for _, e := range entries {
@@ -63,15 +82,15 @@ func egressDenials(entries []sandbox.EgressLogEntry, grants []db.ScopeEgress) []
 		if !ok {
 			continue
 		}
-		latest[h] = last{decision: e.Decision, ts: e.TS}
+		latest[h] = last{decision: e.Decision, ts: e.TS, port: e.Port}
 	}
 	var out []agent.EgressDeniedHost
 	for h, l := range latest {
 		switch l.decision {
 		case "deny":
-			out = append(out, agent.EgressDeniedHost{Host: h, LastDeny: l.ts, Approved: egressGranted(h, grants)})
+			out = append(out, agent.EgressDeniedHost{Host: h, LastDeny: l.ts, Approved: egressGrantedPort(h, l.port, grants)})
 		case sandbox.EgressDecisionResolveFailed:
-			out = append(out, agent.EgressDeniedHost{Host: h, LastDeny: l.ts, Approved: egressGranted(h, grants), Unresolved: true})
+			out = append(out, agent.EgressDeniedHost{Host: h, LastDeny: l.ts, Approved: egressGrantedPort(h, l.port, grants), Unresolved: true})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -89,11 +108,24 @@ func egressDenials(entries []sandbox.EgressLogEntry, grants []db.ScopeEgress) []
 // (sandbox.IsNeverAllowedIP: loopback, link-local, cloud metadata), is never
 // granted: marking it approved would have the planner retry it for ever.
 func egressGranted(host string, grants []db.ScopeEgress) bool {
+	return egressGrantedPort(host, 0, grants)
+}
+
+func egressGrantedPort(host string, port int, grants []db.ScopeEgress) bool {
 	ip, ipErr := netip.ParseAddr(strings.Trim(host, "[]"))
 	if ipErr == nil && sandbox.IsNeverAllowedIP(ip) {
 		return false
 	}
+	portMatches := func(grantPort *int) bool {
+		if grantPort == nil {
+			return true
+		}
+		return port > 0 && *grantPort == port
+	}
 	for _, g := range grants {
+		if !portMatches(g.Port) {
+			continue
+		}
 		switch g.Kind {
 		case "exact_host":
 			d := sandbox.ScopeDomainASCII(strings.TrimSuffix(strings.ToLower(g.Value), "."))

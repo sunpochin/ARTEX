@@ -874,6 +874,10 @@ func (c *checker) variations(reqs []recorded) {
 	px("exact host scope marker", true, func(p *corev1.Pod) {
 		setEnv(p, "ARTEX_SCOPE_DOMAINS", "=app.example.com")
 	})
+	px("port-scoped domain and IP entries", true, func(p *corev1.Pod) {
+		setEnv(p, "ARTEX_SCOPE_DOMAINS", "=app.example.com:8443,example.net:8080")
+		setEnv(p, "ARTEX_SCOPE_CIDRS", "10.0.0.2:19321,[2001:db8::1]:443,198.51.100.0/24:8080")
+	})
 	px("largest scope values (120 KB each)", true, func(p *corev1.Pod) {
 		var d, cs []string
 		for i := 0; len(strings.Join(d, ",")) < 120000; i++ {

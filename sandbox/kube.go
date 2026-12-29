@@ -1123,9 +1123,11 @@ func (b *KubernetesBackend) proxyPolicyObj(name string, kt *kubeTask, scopeCIDRs
 	}
 	// NetworkPolicy rules add up, so each scope block carries the never-reachable
 	// prefixes inside it as except, and a block inside one of them is dropped.
+	// Port-scoped entries emit their TCP port so L3 policy never widens them.
 	var scopeBlocks []any
 scope:
-	for _, sp := range scopePrefixes(scopeCIDRs) {
+	for _, sr := range scopeCIDRRules(scopeCIDRs) {
+		sp := sr.prefix
 		blk := map[string]any{"cidr": sp.String()}
 		var except []string
 		for _, n := range b.never {
@@ -1142,6 +1144,13 @@ scope:
 		}
 		if len(except) > 0 {
 			blk["except"] = except
+		}
+		if sr.port > 0 {
+			egress = append(egress, map[string]any{
+				"to":    []any{map[string]any{"ipBlock": blk}},
+				"ports": []any{map[string]any{"protocol": "TCP", "port": sr.port}},
+			})
+			continue
 		}
 		scopeBlocks = append(scopeBlocks, map[string]any{"ipBlock": blk})
 	}
@@ -1188,20 +1197,12 @@ func configPrefix(c string) (netip.Prefix, error) {
 	return p.Masked(), nil
 }
 
-// scopePrefixes parses scope CIDRs and IPs; ValidateExecRequest
-// (sandbox/validate.go) checks and canonicalizes entries.
-// An IPv4-mapped prefix is read as the IPv4 range it maps, so the private-range
-// filter and the never-reachable excepts apply to it.
-func scopePrefixes(cidrs []string) []netip.Prefix {
-	var out []netip.Prefix
+// scopeCIDRRules parses scope CIDRs, IPs, and optional :port qualifiers.
+func scopeCIDRRules(cidrs []string) []cidrPortRule {
+	var out []cidrPortRule
 	for _, c := range cidrs {
-		if p, err := netip.ParsePrefix(c); err == nil {
-			if p.Addr().Is4In6() && p.Bits() >= 96 {
-				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
-			}
-			out = append(out, p.Masked())
-		} else if a, err := netip.ParseAddr(c); err == nil {
-			out = append(out, netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
+		if p, port, _, err := ParseScopeCIDRPort(c); err == nil {
+			out = append(out, cidrPortRule{prefix: p, port: port})
 		}
 	}
 	return out
@@ -1218,7 +1219,7 @@ func (b *KubernetesBackend) scopeForCluster(cidrs []string) []string {
 	}
 	out := cidrs[:0:0]
 	for _, c := range cidrs {
-		if ps := scopePrefixes([]string{c}); len(ps) == 1 && !slices.ContainsFunc(defaultDeniedPrefixes, ps[0].Overlaps) {
+		if p, _, _, err := ParseScopeCIDRPort(c); err == nil && !slices.ContainsFunc(defaultDeniedPrefixes, p.Overlaps) {
 			out = append(out, c)
 		}
 	}

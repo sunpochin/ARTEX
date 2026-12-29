@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -270,25 +271,37 @@ func taskSandboxRunInfoCheckedContext(ctx context.Context, pg *db.DB, dataDir, t
 	var errs []error
 	seenDom := map[string]bool{}
 	seenCIDR := map[string]bool{}
-	addDom := func(d string) {
+	addDom := func(d string, port int) {
 		d = strings.ToLower(strings.TrimSpace(d))
 		d = strings.TrimPrefix(d, "*.")
 		d = strings.TrimPrefix(d, ".")
-		// The "=" marker is produced only for an exact_host row. A suffix
-		// value that starts with it is dropped, so it cannot be read as an
-		// exact grant. A suffix that merely contains "=" stays here: the
-		// overlay still rejects it when it is not a hostname.
-		if d == "" || strings.HasPrefix(d, "=") {
+		// The "=" marker is produced only for an exact_host row. Reject ":" as
+		// well so a raw port suffix inside domain/value cannot bypass strict parsing.
+		if d == "" || strings.HasPrefix(d, "=") || strings.ContainsRune(d, ':') {
 			return
+		}
+		if port > 0 {
+			d = sandbox.FormatScopeDomainPort(strings.TrimSuffix(d, "."), port, false)
 		}
 		if !seenDom[d] {
 			seenDom[d] = true
 			info.ScopeDomains = append(info.ScopeDomains, d)
 		}
 	}
-	addCIDR := func(c string) {
+	addCIDR := func(c string, port int) {
 		c = strings.TrimSpace(c)
-		if c != "" && !seenCIDR[c] {
+		if c == "" {
+			return
+		}
+		if port > 0 {
+			pfx, _, _, perr := sandbox.ParseScopeCIDRPort(c)
+			if perr != nil {
+				errs = append(errs, fmt.Errorf("task_scope: invalid CIDR %q for port %d: %w", c, port, perr))
+				return
+			}
+			c = sandbox.FormatScopeCIDRPort(pfx, port)
+		}
+		if !seenCIDR[c] {
 			seenCIDR[c] = true
 			info.ScopeCIDRs = append(info.ScopeCIDRs, c)
 		}
@@ -296,13 +309,13 @@ func taskSandboxRunInfoCheckedContext(ctx context.Context, pg *db.DB, dataDir, t
 	// addExact records one hostname. The leading "=" tells the egress policy
 	// to match that name only. A value that is not a single host is dropped,
 	// so a target approval cannot widen into a suffix.
-	addExact := func(d string) {
+	addExact := func(d string, port int) {
 		d = strings.ToLower(strings.TrimSpace(d))
 		d = strings.TrimSuffix(d, ".")
-		if d == "" || strings.ContainsAny(d, "*= \t") || strings.HasPrefix(d, ".") || strings.Contains(d, "..") {
+		if d == "" || strings.ContainsAny(d, "*= \t:[]") || strings.HasPrefix(d, ".") || strings.Contains(d, "..") {
 			return
 		}
-		marked := "=" + d
+		marked := sandbox.FormatScopeDomainPort(d, port, true)
 		if !seenDom[marked] {
 			seenDom[marked] = true
 			info.ScopeDomains = append(info.ScopeDomains, marked)
@@ -336,14 +349,23 @@ func taskSandboxRunInfoCheckedContext(ctx context.Context, pg *db.DB, dataDir, t
 	}
 	var companyIDs []int64
 	seenComp := map[int64]bool{}
-	if rows, err := pg.QueryContext(ctx, `SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0) FROM task_scope WHERE task_id=$1 AND approved_by_operator=true AND COALESCE(expanded,false)=false`, tid); err == nil {
+	if rows, err := pg.QueryContext(ctx, `SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0), port FROM task_scope WHERE task_id=$1 AND approved_by_operator=true AND COALESCE(expanded,false)=false`, tid); err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var kind, dom, netStr, val string
 			var compID int64
-			if err := rows.Scan(&kind, &dom, &netStr, &val, &compID); err != nil {
+			var portNull sql.NullInt64
+			if err := rows.Scan(&kind, &dom, &netStr, &val, &compID, &portNull); err != nil {
 				errs = append(errs, fmt.Errorf("task_scope: %w", err))
 			} else {
+				port := 0
+				if portNull.Valid {
+					if portNull.Int64 < 1 || portNull.Int64 > 65535 {
+						errs = append(errs, fmt.Errorf("task_scope: invalid stored port %d", portNull.Int64))
+						continue
+					}
+					port = int(portNull.Int64)
+				}
 				switch kind {
 				case "company":
 					if compID > 0 && !seenComp[compID] {
@@ -352,21 +374,21 @@ func taskSandboxRunInfoCheckedContext(ctx context.Context, pg *db.DB, dataDir, t
 					}
 				case "domain", "root_domain", "subdomain":
 					if dom != "" {
-						addDom(dom)
+						addDom(dom, port)
 					} else {
-						addDom(val)
+						addDom(val, port)
 					}
 				case "exact_host":
 					if dom != "" {
-						addExact(dom)
+						addExact(dom, port)
 					} else {
-						addExact(val)
+						addExact(val, port)
 					}
 				case "cidr", "ip", "ip_range":
 					if netStr != "" {
-						addCIDR(netStr)
+						addCIDR(netStr, port)
 					} else {
-						addCIDR(val)
+						addCIDR(val, port)
 					}
 				}
 			}
@@ -400,9 +422,9 @@ func taskSandboxRunInfoCheckedContext(ctx context.Context, pg *db.DB, dataDir, t
 		for _, e := range entries {
 			switch e.Kind {
 			case "domain":
-				addDom(e.Value)
+				addDom(e.Value, 0)
 			case "cidr":
-				addCIDR(e.Value)
+				addCIDR(e.Value, 0)
 			}
 		}
 	}
@@ -415,9 +437,9 @@ func taskSandboxRunInfoCheckedContext(ctx context.Context, pg *db.DB, dataDir, t
 			}
 			switch r.Kind {
 			case "exact_domain", "domain_suffix":
-				addDom(r.Pattern)
+				addDom(r.Pattern, 0)
 			case "cidr", "exact_ip":
-				addCIDR(r.Pattern)
+				addCIDR(r.Pattern, 0)
 			}
 		}
 		for _, r := range block {

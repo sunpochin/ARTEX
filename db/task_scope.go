@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 // TaskScope is one row of a task's test scope — coverage scope, not enforced: it is
@@ -31,6 +33,7 @@ type TaskScope struct {
 	Domain             string `json:"domain,omitempty"`
 	Net                string `json:"net,omitempty"`
 	Value              string `json:"value,omitempty"`
+	Port               *int   `json:"port,omitempty"`
 	Source             string `json:"source"`
 	Reason             string `json:"reason,omitempty"`
 	Expanded           bool   `json:"expanded,omitempty"`
@@ -108,34 +111,93 @@ func ipToHostCIDR(ip string) string {
 	return p.String() + "/128"
 }
 
+// portCovers reports whether an existing scope row's optional port covers a
+// candidate's optional port. A nil existing port covers all ports; a non-nil
+// existing port covers only the exact same port.
+func portCovers(existing, cand *int) bool {
+	if existing == nil {
+		return true
+	}
+	return cand != nil && *existing == *cand
+}
+
+func portValOrZero(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func intPtr(v int) *int {
+	if v <= 0 {
+		return nil
+	}
+	p := v
+	return &p
+}
+
+// parseTaskScopeDomain parses a domain-based task_scope value with strict
+// optional ":port" validation so malformed ports fail closed instead of being
+// stripped and widened to all ports.
+func parseTaskScopeDomain(kind, value string) (string, *int, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil, fmt.Errorf("value must not be empty")
+	}
+	if strings.ContainsAny(value, "[]") {
+		return "", nil, fmt.Errorf("invalid %s: %s", kind, value)
+	}
+	var port *int
+	hostPart := value
+	if idx := strings.LastIndexByte(value, ':'); idx >= 0 {
+		hostPart = value[:idx]
+		if strings.ContainsRune(hostPart, ':') {
+			return "", nil, fmt.Errorf("invalid %s port syntax: %s", kind, value)
+		}
+		p, err := sandbox.ParseStrictPort(value[idx+1:])
+		if err != nil {
+			return "", nil, fmt.Errorf("invalid %s port: %w", kind, err)
+		}
+		port = intPtr(p)
+	}
+	d, err := NormalizeTaskScopeDomain(kind, hostPart)
+	if err != nil {
+		return "", nil, err
+	}
+	return d, port, nil
+}
+
+// parseTaskScopeIPCIDRPort validates an ip/cidr entry with optional :port
+// (IPv4:port, [ipv6]:port, ipv4-cidr:port, [ipv6-cidr]:port) while preserving
+// ParseScopeLine's breadth guardrails.
+func parseTaskScopeIPCIDRPort(kind, value string) (normKind, normNet string, port *int, err error) {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return "", "", nil, fmt.Errorf("invalid ip/cidr: %s", value)
+	}
+	pfx, p, _, err := sandbox.ParseScopeCIDRPort(v)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("invalid ip/cidr: %s", value)
+	}
+	// Delegate breadth checks (/16 IPv4, /32 IPv6, IPv4-mapped) to ParseScopeLine
+	// using the bare canonical network without the port suffix.
+	parsed, err := ParseScopeLine(pfx.String())
+	if err != nil {
+		return "", "", nil, err
+	}
+	if parsed.Kind != "ip" && parsed.Kind != "cidr" {
+		return "", "", nil, fmt.Errorf("invalid ip/cidr: %s", value)
+	}
+	return hostPrefixKind(kind, parsed.Net), parsed.Net, intPtr(p), nil
+}
+
 // parseTaskScopeIPCIDR validates and canonicalizes an ip/cidr task-scope entry
 // using the same breadth guardrails as company scope (ParseScopeLine: IPv4 >=
 // /16, IPv6 >= /32, IPv4-mapped IPv6 >= /112, and no IPv6 prefix covering
-// ::ffff:0.0.0.0). Any value containing "/" must parse directly as a CIDR
-// prefix so URLs or path-bearing strings are rejected before ParseScopeLine.
+// ::ffff:0.0.0.0). Any malformed port or path-bearing value is rejected.
 func parseTaskScopeIPCIDR(kind, value string) (normKind, normNet string, err error) {
-	v := strings.TrimSpace(value)
-	if v == "" {
-		return "", "", fmt.Errorf("invalid ip/cidr: %s", value)
-	}
-	if strings.Contains(v, "/") {
-		if _, err := netip.ParsePrefix(v); err != nil {
-			return "", "", fmt.Errorf("invalid ip/cidr: %s", value)
-		}
-	} else {
-		v = ipToHostCIDR(stripHostPort(v))
-		if v == "" {
-			return "", "", fmt.Errorf("invalid ip/cidr: %s", value)
-		}
-	}
-	parsed, err := ParseScopeLine(v)
-	if err != nil {
-		return "", "", err
-	}
-	if parsed.Kind != "ip" && parsed.Kind != "cidr" {
-		return "", "", fmt.Errorf("invalid ip/cidr: %s", value)
-	}
-	return hostPrefixKind(kind, parsed.Net), parsed.Net, nil
+	normKind, normNet, _, err = parseTaskScopeIPCIDRPort(kind, value)
+	return normKind, normNet, err
 }
 
 // hostPrefixKind classifies a full-length prefix (/32 or /128) as kind "ip"
@@ -161,7 +223,7 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 		return false, nil
 	}
 	ts.Kind = hostPrefixKind(ts.Kind, ts.Net)
-	var domainVal, netVal, companyVal, valueVal any
+	var domainVal, netVal, companyVal, valueVal, portVal any
 	if ts.Domain != "" {
 		domainVal = ts.Domain
 	}
@@ -174,13 +236,16 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if ts.Value != "" {
 		valueVal = ts.Value
 	}
+	if ts.Port != nil && *ts.Port > 0 {
+		portVal = *ts.Port
+	}
 	src := ts.Source
 	if src == "" {
 		src = "auto"
 	}
 	query := `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, port, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,$8,NULLIF($9,''),$10,$11)
 ON CONFLICT DO NOTHING`
 	if ts.ApprovedByOperator {
 		// Operator or Turbo path may promote an existing unapproved coverage row to
@@ -188,16 +253,16 @@ ON CONFLICT DO NOTHING`
 		// never enter this branch and always use ON CONFLICT DO NOTHING with false.
 		if src == "manual" {
 			query = `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
-ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, port, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,$8,NULLIF($9,''),false,true)
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''), COALESCE(port,0))
 DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE
 WHERE NOT task_scope.approved_by_operator OR task_scope.source <> 'manual' OR task_scope.expanded`
 		} else {
 			query = `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
-ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, port, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,$8,NULLIF($9,''),false,true)
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''), COALESCE(port,0))
 DO UPDATE SET
 	approved_by_operator = TRUE,
 	source = ` + turboPromotedSourceSQL("task_scope.source", "task_scope.approved_by_operator", "task_scope.expanded") + `,
@@ -211,14 +276,14 @@ WHERE NOT task_scope.approved_by_operator OR task_scope.expanded`
 	)
 	if ts.ApprovedByOperator {
 		if s.tx != nil {
-			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, portVal, src, ts.Reason)
 		} else {
-			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, portVal, src, ts.Reason)
 		}
 	} else if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
+		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, portVal, src, ts.Reason, ts.Expanded, false)
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
+		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, portVal, src, ts.Reason, ts.Expanded, false)
 	}
 	if err != nil {
 		return false, err
@@ -305,7 +370,7 @@ func (s *AssetStore) AddAutoScopeWithReason(taskID int64, assetType, domain, raw
 		ts.ApprovedByOperator = true
 		ts.Expanded = false
 		if ts.Kind == "ip" {
-			if promoted, err := promoteSingleHostIP(s.execer(), taskID, ts.Net, DecidedByTurbo); err != nil {
+			if promoted, err := promoteSingleHostIP(s.execer(), taskID, ts.Net, ts.Port, DecidedByTurbo); err != nil {
 				return err
 			} else if promoted {
 				return nil
@@ -392,11 +457,12 @@ WHERE task_id=$1
   AND COALESCE(domain,'')=$3
   AND COALESCE(net::text,'')=COALESCE(NULLIF($4,'')::cidr::text,'')
   AND COALESCE(company_id,0)=$5
-  AND COALESCE(value,'')=$6`
+  AND COALESCE(value,'')=$6
+  AND COALESCE(port,0)=$7`
 	if forUpdate && s.tx != nil {
 		q += ` FOR UPDATE`
 	}
-	err = s.scopeQuerier().QueryRow(q, ts.TaskID, ts.Kind, ts.Domain, ts.Net, companyID, ts.Value).Scan(&source, &approved, &expanded)
+	err = s.scopeQuerier().QueryRow(q, ts.TaskID, ts.Kind, ts.Domain, ts.Net, companyID, ts.Value, portValOrZero(ts.Port)).Scan(&source, &approved, &expanded)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", false, false, nil
 	}
@@ -438,16 +504,17 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		}
 		ts.CompanyID = &comp.ID
 	case "root_domain", "subdomain", "exact_host":
-		d, err := NormalizeTaskScopeDomain(kind, value)
+		d, port, err := parseTaskScopeDomain(kind, value)
 		if err != nil {
 			return ts, err
 		}
 		ts.Domain = d
+		ts.Port = port
 		if kind == "exact_host" {
 			ts.Kind = "exact_host"
 		}
 	case "ip", "cidr":
-		normKind, normNet, err := parseTaskScopeIPCIDR(ts.Kind, value)
+		normKind, normNet, port, err := parseTaskScopeIPCIDRPort(ts.Kind, value)
 		if err != nil {
 			return ts, err
 		}
@@ -456,6 +523,7 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		// ParseScopeLine enforces the shared /16 (IPv4) / /32 (IPv6) breadth
 		// guardrails.
 		ts.Net = normNet
+		ts.Port = port
 		// Classify by prefix length, not by the presence of "/": a single-host
 		// prefix (/32 or /128) is kind "ip", anything wider is "cidr". The agent
 		// path stores a single host as kind "ip" (ipToHostCIDR always adds /32),
@@ -489,7 +557,7 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		}
 		for _, r := range rows {
 			if r.Source == "agent" && !r.ApprovedByOperator &&
-				(scopeRowCovers(ts, r) || (r.Kind == ts.Kind && r.Domain != "" && r.Domain == ts.Domain)) {
+				(scopeRowCovers(ts, r) || (r.Kind == ts.Kind && r.Domain != "" && r.Domain == ts.Domain && portCovers(ts.Port, r.Port))) {
 				ts.ApprovedRequest = true
 				break
 			}
@@ -525,7 +593,7 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		// asking for the same host after every refresh (#1268). Drop a legacy
 		// cidr twin when an ip row already exists, and normalize the row that
 		// remains so later lookups see one approved single-host grant.
-		promoted, err := promoteSingleHostIP(s.execer(), taskID, ts.Net, ts.Source)
+		promoted, err := promoteSingleHostIP(s.execer(), taskID, ts.Net, ts.Port, ts.Source)
 		if err != nil {
 			return ts, err
 		}
@@ -662,6 +730,9 @@ func (s *AssetStore) isScopeExpansion(taskID int64, candidate TaskScope) (bool, 
 }
 
 func scopeRowCovers(existing, cand TaskScope) bool {
+	if !portCovers(existing.Port, cand.Port) {
+		return false
+	}
 	switch cand.Kind {
 	case "root_domain", "subdomain":
 		if existing.Domain == "" || cand.Domain == "" {
@@ -744,7 +815,7 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
 	rows, err := s.scopeQuerier().Query(`
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.port, ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
        COALESCE(ts.approved_by_operator,false)
 FROM task_scope ts
 LEFT JOIN companies c ON c.id=ts.company_id
@@ -757,12 +828,17 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 	for rows.Next() {
 		var t TaskScope
 		var cid int64
-		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason, &t.Expanded, &t.ApprovedByOperator); err != nil {
+		var port sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &port, &t.Source, &t.Reason, &t.Expanded, &t.ApprovedByOperator); err != nil {
 			return nil, err
 		}
 		t.TaskID = taskID
 		if cid > 0 {
 			t.CompanyID = &cid
+		}
+		if port.Valid && port.Int64 >= 1 && port.Int64 <= 65535 {
+			p := int(port.Int64)
+			t.Port = &p
 		}
 		out = append(out, t)
 	}
@@ -828,7 +904,9 @@ func (s *AssetStore) CoverageEnabled(taskID int64) (bool, error) {
 // anything else stays out of the coverage denominator and list_untested_assets.
 const declaredScopeFilter = `(ts.source <> 'auto' OR EXISTS (
     SELECT 1 FROM task_scope d
-    WHERE d.task_id = ts.task_id AND d.source <> 'auto' AND (
+    WHERE d.task_id = ts.task_id AND d.source <> 'auto'
+      AND (d.port IS NULL OR (ts.port IS NOT NULL AND ts.port = d.port))
+      AND (
          (d.kind IN ('root_domain','subdomain') AND ts.domain IS NOT NULL
           AND (ts.domain = d.domain OR right(ts.domain, length(d.domain)+1) = '.' || d.domain))
       OR (d.kind = 'exact_host' AND ts.kind = 'exact_host'
@@ -840,6 +918,8 @@ const declaredScopeFilter = `(ts.source <> 'auto' OR EXISTS (
 
 // Keep the owner with each match so both coverage queries can apply their
 // company boundary to the entire union, including overlapping scope kinds.
+// Exclude port-restricted rows here so coverage does not count unrelated ports
+// until service/endpoint port matching lands in a follow-up.
 const coverageScopeMatches = `
 scope_matches AS (
   SELECT a.id, a.company_id, a.type,
@@ -850,19 +930,19 @@ scope_matches AS (
   SELECT a.id, a.company_id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM scope_rows ts JOIN assets a ON a.root_domain = ts.domain
-  WHERE ts.kind='root_domain'
+  WHERE ts.kind='root_domain' AND ts.port IS NULL
   UNION
   SELECT a.id, a.company_id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM scope_rows ts JOIN assets a ON a.domain = ts.domain
-  WHERE ts.kind='subdomain'
+  WHERE ts.kind='subdomain' AND ts.port IS NULL
   UNION
   SELECT a.id, a.company_id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM scope_rows ts JOIN assets a
     ON ` + normAssetDomain + ` <> ''
    AND ` + normAssetDomain + ` = rtrim(lower(btrim(ts.domain)), '.')
-  WHERE ts.kind='exact_host'
+  WHERE ts.kind='exact_host' AND ts.port IS NULL
   UNION
   SELECT a.id, a.company_id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -1335,7 +1415,7 @@ func (s *AssetStore) HostInDeclaredScope(taskID int64, host string) (bool, error
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
 		rows, err := s.db.Query(`SELECT COALESCE(net::text,'') FROM task_scope
-WHERE task_id=$1 AND source <> 'auto' AND kind IN ('ip','cidr')`, taskID)
+WHERE task_id=$1 AND source <> 'auto' AND kind IN ('ip','cidr') AND port IS NULL`, taskID)
 		if err != nil {
 			return false, err
 		}
@@ -1356,7 +1436,7 @@ WHERE task_id=$1 AND source <> 'auto' AND kind IN ('ip','cidr')`, taskID)
 		return false, nil
 	}
 	rows, err := s.db.Query(`SELECT kind, COALESCE(domain,'') FROM task_scope
-WHERE task_id=$1 AND source <> 'auto' AND kind IN ('root_domain','subdomain','exact_host')`, taskID)
+WHERE task_id=$1 AND source <> 'auto' AND kind IN ('root_domain','subdomain','exact_host') AND port IS NULL`, taskID)
 	if err != nil {
 		return false, err
 	}

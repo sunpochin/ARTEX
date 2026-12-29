@@ -35,14 +35,11 @@ func hasNonExampleEgressScope(domains, cidrs []string) bool {
 		}
 	}
 	for _, d := range domains {
-		d = strings.TrimSpace(d)
-		if strings.HasPrefix(d, "=") {
-			d = strings.TrimPrefix(d, "=")
-			if d == "" || strings.Contains(d, "=") || strings.HasPrefix(d, "*.") || strings.HasPrefix(d, ".") {
-				continue
-			}
+		host, _, _, err := sandbox.SplitScopeDomainPort(d)
+		if err != nil {
+			continue
 		}
-		if d != "" && !db.IsPlaceholderExampleDomain(d) {
+		if host != "" && !db.IsPlaceholderExampleDomain(host) {
 			return true
 		}
 	}

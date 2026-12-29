@@ -3211,6 +3211,9 @@ func notifyScopeApproval(t *Task, ts db.TaskScope) bool {
 func scopeApprovalTarget(ts db.TaskScope) string {
 	for _, label := range []string{ts.Domain, ts.Net, ts.Value, ts.CompanyName} {
 		if label != "" {
+			if ts.Port != nil && *ts.Port > 0 && (label == ts.Domain || label == ts.Net) {
+				return fmt.Sprintf("%s:%d", label, *ts.Port)
+			}
 			return label
 		}
 	}

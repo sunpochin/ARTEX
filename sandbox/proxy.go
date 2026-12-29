@@ -219,6 +219,13 @@ func splitHostPortDefault(raw string, defaultPort int) (string, int, error) {
 			}
 			return h, port, nil
 		}
+		// Only fall back to defaultPort for valid bare IPv6 literals; reject
+		// malformed host:port forms instead of silently assuming defaultPort.
+		unbracketed := strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "[")
+		if addr, aerr := netip.ParseAddr(unbracketed); aerr == nil && addr.Is6() {
+			return unbracketed, defaultPort, nil
+		}
+		return "", 0, err
 	}
 	return strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "["), defaultPort, nil
 }

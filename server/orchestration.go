@@ -21,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -383,13 +384,18 @@ func hostCoveredByScopeDomains(host string, scopeDomains []string) bool {
 		return false
 	}
 	for _, entry := range scopeDomains {
-		if exact, ok := strings.CutPrefix(entry, "="); ok {
-			if h == db.DomainKey(exact) {
+		host, port, exact, err := sandbox.SplitScopeDomainPort(entry)
+		if err != nil || port > 0 {
+			// Port-restricted scope does not cover the entire host.
+			continue
+		}
+		if exact {
+			if h == db.DomainKey(host) {
 				return true
 			}
 			continue
 		}
-		d := db.DomainKey(entry)
+		d := db.DomainKey(host)
 		if d != "" && (h == d || strings.HasSuffix(h, "."+d)) {
 			return true
 		}
@@ -403,7 +409,7 @@ func hostCoveredByApprovedTaskScopes(host string, scopes []db.TaskScope) bool {
 		return false
 	}
 	for _, sc := range scopes {
-		if !sc.ApprovedByOperator {
+		if !sc.ApprovedByOperator || sc.Port != nil {
 			continue
 		}
 		d := db.DomainKey(sc.Domain)
@@ -495,10 +501,14 @@ func singleLabelScopeHosts(scopeDomains []string, scopes []db.TaskScope) map[str
 		hosts[h] = true
 	}
 	for _, entry := range scopeDomains {
-		add(entry)
+		host, port, _, err := sandbox.SplitScopeDomainPort(entry)
+		if err != nil || port > 0 {
+			continue
+		}
+		add(host)
 	}
 	for _, sc := range scopes {
-		if !sc.ApprovedByOperator {
+		if !sc.ApprovedByOperator || sc.Port != nil {
 			continue
 		}
 		switch sc.Kind {
