@@ -456,6 +456,11 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err == nil {
 		recordSandboxProxy(info.TaskID, resp.ProxyRevision, resp.ProxyHosts...)
+		capTok := ""
+		if capCfg != nil {
+			capTok = capCfg.Token
+		}
+		recordWireEgressProxy(info.TaskID, resp.ProxyRevision, resp.ProxyHosts, wireEgressScopeKey(info, capTok))
 	}
 	// A run deadline or task cancellation says nothing about runner health.
 	// Keep this guard even for runner implementations that wrap cancellation.

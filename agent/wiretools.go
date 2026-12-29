@@ -418,17 +418,6 @@ func reserveWireLogins(ctx context.Context, toolName string, times int, reqs ...
 func wirePolicyDial(ctx context.Context, toolName string) wire.DialContext {
 	_, scoped := intercept.TargetScopeFromContext(ctx)
 	return func(dctx context.Context, network, addr string) (net.Conn, error) {
-		gateDial := intercept.PinnedDialer(toolName, scoped)
-		if proxy := WireUpstreamProxyFrom(dctx); proxy != "" {
-			open, err := traffic.ProxyDialer(proxy)
-			if err != nil {
-				return nil, wire.WrapLocalError(fmt.Errorf("sandbox %s blocked: invalid global egress proxy", toolName))
-			}
-			// The operator's Global Proxy is the route for target traffic.
-			// Resolve and pin the target first, then open that exact address
-			// through the proxy so the proxy never resolves the name itself.
-			gateDial = intercept.PinnedDialerVia(toolName, scoped, open)
-		}
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, wire.WrapLocalError(fmt.Errorf("invalid target %q: %w", addr, err))
@@ -444,11 +433,47 @@ func wirePolicyDial(ctx context.Context, toolName string) wire.DialContext {
 		if pol == nil {
 			return nil, wire.WrapLocalError(fmt.Errorf("sandbox %s blocked: missing task egress policy", toolName))
 		}
+		sandboxReq := SandboxRequired()
+		var info SandboxRunInfo
+		if sandboxReq {
+			var ok bool
+			info, ok = SandboxRunInfoFromContext(dctx)
+			if !ok || strings.TrimSpace(info.TaskID) == "" {
+				info, ok = SandboxRunInfoFromContext(ctx)
+			}
+			if !ok || strings.TrimSpace(info.TaskID) == "" {
+				return nil, wire.WrapLocalError(fmt.Errorf("sandbox %s blocked: missing sandbox task context", toolName))
+			}
+		}
 		pinned, err := pol.Check(dctx, host, port, strings.ToLower(toolName))
 		if err != nil {
 			return nil, wire.WrapLocalError(fmt.Errorf("sandbox %s blocked: %w", toolName, err))
 		}
 		dctx = intercept.WithSandboxIdentity(dctx, host, pinned)
+		if sandboxReq {
+			// Route all sandboxed wire traffic through the task's egress proxy
+			// over SOCKS5 instead of dialing from the panel container or
+			// bypassing containment via a panel-level global proxy.
+			socksTarget := wireEgressTargetAddr(host, port, pinned)
+			gateDial := intercept.PinnedDialerVia(toolName, scoped, func(openCtx context.Context, openNet, _ string) (net.Conn, error) {
+				if !strings.HasPrefix(openNet, "tcp") {
+					return nil, wire.WrapLocalError(fmt.Errorf("sandbox %s blocked: unsupported network %q", toolName, openNet))
+				}
+				return dialTaskEgressSOCKS5(openCtx, toolName, info, socksTarget)
+			})
+			return gateDial(dctx, network, net.JoinHostPort(pinned.String(), strconv.Itoa(port)))
+		}
+		gateDial := intercept.PinnedDialer(toolName, scoped)
+		if proxy := WireUpstreamProxyFrom(dctx); proxy != "" {
+			open, err := traffic.ProxyDialer(proxy)
+			if err != nil {
+				return nil, wire.WrapLocalError(fmt.Errorf("sandbox %s blocked: invalid global egress proxy", toolName))
+			}
+			// The operator's Global Proxy is the route for target traffic.
+			// Resolve and pin the target first, then open that exact address
+			// through the proxy so the proxy never resolves the name itself.
+			gateDial = intercept.PinnedDialerVia(toolName, scoped, open)
+		}
 		return gateDial(dctx, network, net.JoinHostPort(pinned.String(), strconv.Itoa(port)))
 	}
 }
