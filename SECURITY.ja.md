@@ -1,6 +1,6 @@
 # セキュリティポリシー
 
-[English](SECURITY.md) · [Deutsch](SECURITY.de.md) · [日本語](SECURITY.ja.md) · [Русский](SECURITY.ru.md)
+[English](SECURITY.md) · [Deutsch](SECURITY.de.md) · [日本語](SECURITY.ja.md) · [Русский](SECURITY.ru.md) · [繁體中文（台灣）](SECURITY.zh-TW.md)
 
 > このドキュメントは [SECURITY.md](SECURITY.md) の日本語訳です。内容に相違がある場合は英語版が公式の参照元となります。
 

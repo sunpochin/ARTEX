@@ -1,6 +1,6 @@
 # Contributing
 
-[English](CONTRIBUTING.md) · [Deutsch](CONTRIBUTING.de.md) · [日本語](CONTRIBUTING.ja.md) · [Русский](CONTRIBUTING.ru.md)
+[English](CONTRIBUTING.md) · [Deutsch](CONTRIBUTING.de.md) · [日本語](CONTRIBUTING.ja.md) · [Русский](CONTRIBUTING.ru.md) · [繁體中文（台灣）](CONTRIBUTING.zh-TW.md)
 
 ## First contribution
 

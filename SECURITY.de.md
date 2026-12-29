@@ -1,6 +1,6 @@
 # Sicherheitsrichtlinie
 
-[English](SECURITY.md) · [Deutsch](SECURITY.de.md) · [日本語](SECURITY.ja.md) · [Русский](SECURITY.ru.md)
+[English](SECURITY.md) · [Deutsch](SECURITY.de.md) · [日本語](SECURITY.ja.md) · [Русский](SECURITY.ru.md) · [繁體中文（台灣）](SECURITY.zh-TW.md)
 
 > Deutsche Übersetzung von [SECURITY.md](SECURITY.md). Bei Abweichungen ist die englische Fassung die offizielle Referenz.
 
