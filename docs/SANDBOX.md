@@ -247,10 +247,16 @@ denylisted address, a closed port, a filtered port and an unreachable host
 alike; a scan with no usable proxy says so and exits 1. It takes `-sT -Pn -n
 -6 -p -oN -oX --open --reason -v -d -T --max-rate --max-retries
 --unprivileged` and single IP address or host name targets, refuses raw SYN,
-UDP, ICMP and other raw-packet modes, and is bounded to 1024 connections per
-run, 16 in flight (1 at `-T0` to `-T2`), 10 seconds per connection and 5
-minutes per run. A run that reaches the 5 minutes names the ports it has no
-answer for as `NOT SCANNED`, in the form of a `-p` list for the next run. So does
+UDP, ICMP and other raw-packet modes, and is bounded by default to 65535
+connections per run (enough for a full single-host `-p-` scan), 16 in flight
+(1 at `-T0` to `-T2`), 10 seconds per connection and 5 minutes per run. Set
+`ARTEX_NMAP_MAX_PROBES` (1 to 1048560), `ARTEX_NMAP_IN_FLIGHT` (1 to 1024), or
+`ARTEX_NMAP_SCAN_BUDGET` (positive Go duration) to override those limits; `-T0`
+to `-T2` still drops concurrency to 1. Both normal output and `-oX` XML
+(`<scaninfo>` and `<runstats>`) report requested vs probed coverage. A run that
+reaches its time limit names the ports it has no answer for as `NOT SCANNED`, in
+the form of a `-p` list for the next run, and marks the XML `<finished>` as
+`exit="error"`. So does
 a run that the timeout of its call ends first: a Bash call without `timeout_ms`
 stops after 2 minutes.
 Version detection (`-sV`), default scripts (`-sC`) and other

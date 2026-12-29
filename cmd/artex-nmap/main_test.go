@@ -357,17 +357,30 @@ func TestTaskProxyScanUnsupportedOptionsRefused(t *testing.T) {
 	}
 }
 
-// A run is bounded in connections and in output, and without -p it scans the
+// A run is bounded in connections and in output, accepts full-range single-host
+// scans by default, honours ARTEX_NMAP_MAX_PROBES, and without -p scans the
 // most frequent ports of nmap's services file.
 func TestTaskProxyScanBounded(t *testing.T) {
 	useServices(t)
 	tp := newTaskProxy(t, []string{"203.0.113.10/32", "203.0.113.11/32"}, nil, nil)
+	// Multi-host -p- exceeds the default 65535 cap.
+	code, out, errOut := scanWith(tp.env, "-sT", "-Pn", "-p-", "203.0.113.10", "203.0.113.11")
+	if code != 1 || out != "" || !strings.Contains(errOut, "65535") || !strings.Contains(errOut, envMaxProbes) {
+		t.Fatalf("multi-host -p- not refused: exit %d\n%s\n%s", code, out, errOut)
+	}
+	// Raising or lowering the cap via ARTEX_NMAP_MAX_PROBES is enforced before probing.
+	cappedEnv := func(k string) string {
+		if k == envMaxProbes {
+			return "1024"
+		}
+		return tp.env(k)
+	}
 	for _, args := range [][]string{
 		{"-sT", "-Pn", "-p-", "203.0.113.10"},
 		{"-sT", "-Pn", "-p", "1-600", "203.0.113.10", "203.0.113.11"},
 	} {
-		code, out, errOut := scanWith(tp.env, args...)
-		if code != 1 || out != "" || !strings.Contains(errOut, "1024") {
+		code, out, errOut = scanWith(cappedEnv, args...)
+		if code != 1 || out != "" || !strings.Contains(errOut, "1024") || !strings.Contains(errOut, envMaxProbes) {
 			t.Fatalf("%v not refused for its size: exit %d\n%s\n%s", args, code, out, errOut)
 		}
 	}
@@ -375,7 +388,13 @@ func TestTaskProxyScanBounded(t *testing.T) {
 		t.Fatalf("an oversized scan reached the proxy")
 	}
 
-	code, out, errOut := scanWith(tp.env, "-sT", "-Pn", "-n", "-p", "1000-1299", "203.0.113.10")
+	// Single-host -p- parses cleanly to all 65535 TCP ports.
+	opts, err := parseArgs([]string{"-sT", "-Pn", "-p-", "203.0.113.10"}, nil)
+	if err != nil || len(opts.ports) != 65535 || opts.ports[0] != 1 || opts.ports[65534] != 65535 {
+		t.Fatalf("parseArgs(-p-) = %d ports, err=%v; want 65535", len(opts.ports), err)
+	}
+
+	code, out, errOut = scanWith(tp.env, "-sT", "-Pn", "-n", "-p", "1000-1299", "203.0.113.10")
 	if code != 0 || !strings.Contains(out, "Not shown: 300 closed tcp ports (300 conn-refused)") {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
 	}
@@ -568,8 +587,9 @@ func TestTaskProxyScanNamesPortsCutOffByTheTimeLimit(t *testing.T) {
 
 	const rest = "5-30,40,50-60"
 	// -T2 probes one port at a time, so the scan stops at port 5.
+	xmlPath := filepath.Join(t.TempDir(), "partial.xml")
 	args := []string{"-sT", "-Pn", "-n", "-T2", "-p", "1-30,40,50-60", "203.0.113.10"}
-	code, out, errOut := scanWith(env, args...)
+	code, out, errOut := scanWith(env, append(append([]string(nil), args...), "-oX", xmlPath)...)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
 	}
@@ -579,8 +599,23 @@ func TestTaskProxyScanNamesPortsCutOffByTheTimeLimit(t *testing.T) {
 	if strings.Contains(out, "38 port(s) INCONCLUSIVE") || strings.Contains(out, "Scan done") {
 		t.Fatalf("a scan that was cut off reads as a complete one:\n%s", out)
 	}
-	if !strings.Contains(out, "refused 4 scanned port(s)") {
-		t.Fatalf("the ports with an answer are missing:\n%s", out)
+	if !strings.Contains(out, "refused 4 scanned port(s)") || !strings.Contains(out, "38 port(s) were not scanned.") || !strings.Contains(out, "(4/42 probed, 38 not scanned)") {
+		t.Fatalf("the ports with an answer or coverage summary are missing:\n%s", out)
+	}
+	raw, err := os.ReadFile(xmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmlText := string(raw)
+	for _, want := range []string{
+		`numservices="42" services="1-30,40,50-60"`,
+		`exit="error"`,
+		`summary="incomplete: 4/42 probe(s) finished (42 requested port(s) x 1 target(s)); 38 not scanned"`,
+		`before it had an answer for 38 port(s).`,
+	} {
+		if !strings.Contains(xmlText, want) {
+			t.Fatalf("partial XML lacks %q:\n%s", want, xmlText)
+		}
 	}
 	// The list can be passed to the next run as it is.
 	if ports, err := parsePorts(rest); err != nil || portSpec(ports) != rest {
@@ -617,11 +652,149 @@ func TestTaskProxyScanReportsWhenItIsStopped(t *testing.T) {
 	}
 }
 
-// Without a cut-off the report stays as it was.
+// Without a cut-off the report stays as it was and records complete coverage.
 func TestTaskProxyScanCompleteRunHasNoUnscannedPorts(t *testing.T) {
 	useServices(t)
-	code, out, errOut := scanWith(refuseUpTo(t, 100, func() {}), "-sT", "-Pn", "-n", "-p", "1-60", "203.0.113.10")
-	if code != 0 || strings.Contains(out, "NOT SCANNED") || !strings.Contains(out, "Scan done: 1 address(es)") {
+	xmlPath := filepath.Join(t.TempDir(), "complete.xml")
+	code, out, errOut := scanWith(refuseUpTo(t, 100, func() {}), "-sT", "-Pn", "-n", "-p", "1-60", "203.0.113.10", "-oX", xmlPath)
+	if code != 0 || strings.Contains(out, "NOT SCANNED") || !strings.Contains(out, "Scan done: 1 address(es)") || !strings.Contains(out, "(60/60 probed)") {
 		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+	}
+	raw, err := os.ReadFile(xmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmlText := string(raw)
+	if !strings.Contains(xmlText, `exit="success"`) || !strings.Contains(xmlText, `summary="complete: 60/60 probe(s) finished (60 requested port(s) x 1 target(s)); 0 not scanned"`) {
+		t.Fatalf("complete XML missing coverage stats:\n%s", xmlText)
+	}
+}
+
+// Scans above the old 1024-port cap complete in one invocation, including high
+// ports such as 18431, without forcing manual chunking.
+func TestTaskProxyScanAboveLegacyCap(t *testing.T) {
+	useServices(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				greeting, req := make([]byte, 3), make([]byte, 10)
+				if _, err := io.ReadFull(c, greeting); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x00})
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				reply := byte(0x05)
+				if int(binary.BigEndian.Uint16(req[8:])) == 18431 {
+					reply = 0x00
+				}
+				_, _ = c.Write([]byte{0x05, reply, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			}()
+		}
+	}()
+	env := envOf(map[string]string{
+		"ALL_PROXY":   "socks5h://" + ln.Addr().String(),
+		envInFlight:   "32",
+		envScanBudget: "30s",
+	})
+	xmlPath := filepath.Join(t.TempDir(), "wide.xml")
+	code, out, errOut := scanWith(env, "-sT", "-Pn", "-n", "-p", "17400-18600", "203.0.113.10", "-oX", xmlPath)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s\n%s", code, out, errOut)
+	}
+	if s := portStates(out)["18431"]; s != "open proxy-connect" {
+		t.Fatalf("port 18431 = %q, want open proxy-connect:\n%s", s, out)
+	}
+	if !strings.Contains(out, "(1201/1201 probed)") || !strings.Contains(out, "Not shown: 1200 closed tcp ports (1200 conn-refused)") {
+		t.Fatalf("unexpected summary for 1201-port scan:\n%s", out)
+	}
+	raw, err := os.ReadFile(xmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `numservices="1201" services="17400-18600"`) || !strings.Contains(string(raw), `exit="success"`) {
+		t.Fatalf("wide scan XML lacks expected coverage:\n%s", raw)
+	}
+}
+
+func TestConfigOverridesAndValidation(t *testing.T) {
+	cfg, err := loadConfig(envOf(map[string]string{
+		envMaxProbes:  "2048",
+		envInFlight:   "32",
+		envScanBudget: "90s",
+	}))
+	if err != nil || cfg.maxProbes != 2048 || cfg.inFlight != 32 || cfg.scanBudget != 90*time.Second {
+		t.Fatalf("loadConfig valid = %+v, err=%v", cfg, err)
+	}
+	// -T2 still drops concurrency to 1; -T4 restores the configured default.
+	opts, err := parseArgsWithConfig([]string{"-T2", "-p", "80", "203.0.113.10"}, nil, cfg)
+	if err != nil || opts.inFlight != 1 {
+		t.Fatalf("-T2 with custom inFlight = %+v, err=%v; want 1", opts, err)
+	}
+	opts, err = parseArgsWithConfig([]string{"-T4", "-p", "80", "203.0.113.10"}, nil, cfg)
+	if err != nil || opts.inFlight != 32 {
+		t.Fatalf("-T4 with custom inFlight = %+v, err=%v; want 32", opts, err)
+	}
+	for _, m := range []map[string]string{
+		{envMaxProbes: "0"},
+		{envMaxProbes: "-1"},
+		{envMaxProbes: "abc"},
+		{envMaxProbes: "2000000"},
+		{envInFlight: "0"},
+		{envInFlight: "2000"},
+		{envScanBudget: "0s"},
+		{envScanBudget: "-5s"},
+		{envScanBudget: "soon"},
+	} {
+		code, out, errOut := scanWith(envOf(m), "-p", "80", "203.0.113.10")
+		if code != 1 || out != "" || !strings.Contains(errOut, "Nothing was scanned.") {
+			t.Errorf("invalid env %v: exit %d stdout=%q stderr=%q", m, code, out, errOut)
+		}
+	}
+	// ARTEX_NMAP_SCAN_BUDGET also appears in the cut-off message.
+	env := refuseUpTo(t, 1, func() {})
+	budgetEnv := func(k string) string {
+		if k == envScanBudget {
+			return "1s"
+		}
+		return env(k)
+	}
+	code, out, errOut := scanWith(budgetEnv, "-sT", "-Pn", "-n", "-T2", "-p", "1-5", "203.0.113.10")
+	if code != 0 || !strings.Contains(out, "reached its time limit of 1s") || !strings.Contains(out, "-p 2-5\n") {
+		t.Fatalf("ARTEX_NMAP_SCAN_BUDGET cut-off mismatch: exit %d\n%s\n%s", code, out, errOut)
+	}
+}
+
+func TestUnreachableProxyXMLMarksError(t *testing.T) {
+	useServices(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+	xmlPath := filepath.Join(t.TempDir(), "unreachable.xml")
+	code, _, errOut := scanWith(envOf(map[string]string{"ALL_PROXY": "socks5h://" + closedAddr}), "-sT", "-Pn", "-n", "-p", "80", "203.0.113.10", "-oX", xmlPath)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, errOut)
+	}
+	raw, err := os.ReadFile(xmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmlText := string(raw)
+	if !strings.Contains(xmlText, `exit="error"`) || !strings.Contains(xmlText, "task proxy not reached") {
+		t.Fatalf("unreachable proxy XML must not report success:\n%s", xmlText)
 	}
 }

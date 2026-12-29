@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <nmaprun scanner="artex-nmap" args="nmap -Pn -sT -n -p 80,81 203.0.113.10 198.51.100.20 -oX scan.xml" version="task-proxy-connect">
- <scaninfo type="connect" protocol="tcp"></scaninfo>
+ <scaninfo type="connect" protocol="tcp" numservices="2" services="80-81"></scaninfo>
  <host>
   <status state="up" reason="proxy-connect"></status>
   <address addr="203.0.113.10" addrtype="ipv4"></address>
@@ -31,4 +31,8 @@
    </port>
   </ports>
  </host>
+ <runstats>
+  <finished exit="success" summary="complete: 4/4 probe(s) finished (2 requested port(s) x 2 target(s)); 0 not scanned"></finished>
+  <hosts up="1" down="0" total="2"></hosts>
+ </runstats>
 </nmaprun>

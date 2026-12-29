@@ -41,19 +41,68 @@ import (
 )
 
 const (
-	maxProbes       = 1024 // connections through the proxy per run
-	defaultInFlight = 16
-	defaultTopPorts = 1000
-	listThreshold   = 25 // non-open ports listed one by one up to this count
-	stateOpen       = "open"
-	stateClosed     = "closed"
-	stateUnknown    = "inconclusive"
+	defaultMaxProbes   = 65535 // fits a full single-host TCP range (-p-)
+	maxAllowedProbes   = 65535 * 16
+	defaultInFlight    = 16
+	maxInFlight        = 1024
+	defaultTopPorts    = 1000
+	listThreshold      = 25   // non-open ports listed one by one up to this count
+	xmlServicesAttrMax = 4096 // cap <scaninfo services="..."> length for sparse specs
+	stateOpen          = "open"
+	stateClosed        = "closed"
+	stateUnknown       = "inconclusive"
+
+	envMaxProbes  = "ARTEX_NMAP_MAX_PROBES"
+	envInFlight   = "ARTEX_NMAP_IN_FLIGHT"
+	envScanBudget = "ARTEX_NMAP_SCAN_BUDGET"
 
 	// Reasons of the ports that have no answer because the run reached
 	// scanBudget or was stopped: never probed, or cut off during the probe.
 	reasonNotScanned = "not-scanned"
 	reasonTimeLimit  = "time-limit"
 )
+
+type scanConfig struct {
+	maxProbes  int
+	inFlight   int
+	scanBudget time.Duration
+}
+
+func defaultConfig() scanConfig {
+	return scanConfig{
+		maxProbes:  defaultMaxProbes,
+		inFlight:   defaultInFlight,
+		scanBudget: scanBudget,
+	}
+}
+
+// loadConfig reads optional worker-side limit overrides. Invalid values fail
+// closed before any probe is sent so typos never widen or shrink a scan silently.
+func loadConfig(getenv func(string) string) (scanConfig, error) {
+	cfg := defaultConfig()
+	if raw := strings.TrimSpace(getenv(envMaxProbes)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > maxAllowedProbes {
+			return scanConfig{}, fmt.Errorf("invalid %s %q: use an integer between 1 and %d", envMaxProbes, raw, maxAllowedProbes)
+		}
+		cfg.maxProbes = n
+	}
+	if raw := strings.TrimSpace(getenv(envInFlight)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > maxInFlight {
+			return scanConfig{}, fmt.Errorf("invalid %s %q: use an integer between 1 and %d", envInFlight, raw, maxInFlight)
+		}
+		cfg.inFlight = n
+	}
+	if raw := strings.TrimSpace(getenv(envScanBudget)); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return scanConfig{}, fmt.Errorf("invalid %s %q: use a positive duration such as 2m or 10m", envScanBudget, raw)
+		}
+		cfg.scanBudget = d
+	}
+	return cfg, nil
+}
 
 // Test seams.
 var (
@@ -62,7 +111,7 @@ var (
 	servicesPath = "/usr/share/nmap/nmap-services"
 )
 
-const supportedHelp = "Supported: -sT -Pn -n -6 -p <ports> -oN <file> -oX <file> --open --reason -v -d -T<0-5> --max-rate <n> --max-retries <n> --unprivileged, and IP address or host name targets."
+const supportedHelp = "Supported: -sT -Pn -n -6 -p <ports> -oN <file> -oX <file> --open --reason -v -d -T<0-5> --max-rate <n> --max-retries <n> --unprivileged, and IP address or host name targets. Optional env: ARTEX_NMAP_MAX_PROBES, ARTEX_NMAP_IN_FLIGHT, ARTEX_NMAP_SCAN_BUDGET."
 
 const bypassNote = "Do not run /usr/bin/nmap instead: the worker has no direct route, so its filtered or net-unreach results are inconclusive, not evidence."
 
@@ -112,8 +161,13 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fmt.Fprintf(stdout, "nmap (ARTEX task-proxy TCP connect scan)\nRuns TCP connect scans through the task egress proxy (ALL_PROXY).\n%s\n%s\n", supportedHelp, bypassNote)
 		return 0
 	}
+	cfg, err := loadConfig(getenv)
+	if err != nil {
+		fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): %v\nNothing was scanned.\n", err)
+		return 1
+	}
 	services, top := loadServices(servicesPath)
-	opts, err := parseArgs(args, top)
+	opts, err := parseArgsWithConfig(args, top, cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "nmap (ARTEX task-proxy scan): %v\nNothing was scanned.\n", err)
 		return 1
@@ -126,8 +180,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 
 	start := time.Now()
-	results := scan(ctx, proxy, opts)
-	opts.cutOff = fmt.Sprintf("reached its time limit of %s", scanBudget)
+	results := scan(ctx, proxy, opts, cfg.scanBudget)
+	opts.cutOff = fmt.Sprintf("reached its time limit of %s", cfg.scanBudget)
 	if ctx.Err() != nil {
 		opts.cutOff = "was stopped from outside, for example by the timeout of the call,"
 	}
@@ -145,7 +199,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		}
 	}
 	if opts.xmlPath != "" {
-		raw := renderXML(opts, results, services)
+		raw := renderXML(opts, results, services, reachedProxy)
 		if opts.xmlPath == "-" {
 			_, _ = stdout.Write(raw)
 		} else if err := os.WriteFile(opts.xmlPath, raw, 0o644); err != nil {
@@ -178,7 +232,11 @@ func unsupported(opt string) error {
 }
 
 func parseArgs(args []string, top []int) (*options, error) {
-	o := &options{args: args, inFlight: defaultInFlight}
+	return parseArgsWithConfig(args, top, defaultConfig())
+}
+
+func parseArgsWithConfig(args []string, top []int, cfg scanConfig) (*options, error) {
+	o := &options{args: args, inFlight: cfg.inFlight}
 	portsSet := false
 	value := func(i *int, opt, attached string) (string, error) {
 		if attached != "" {
@@ -236,7 +294,7 @@ func parseArgs(args []string, top []int) (*options, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid timing template -T%s", v)
 			}
-			o.inFlight = defaultInFlight
+			o.inFlight = cfg.inFlight
 			if n <= 2 {
 				o.inFlight = 1
 			}
@@ -245,7 +303,7 @@ func parseArgs(args []string, top []int) (*options, error) {
 			if err != nil {
 				return nil, err
 			}
-			if o.ports, err = parsePorts(v); err != nil {
+			if o.ports, err = parsePortsWithLimit(v, cfg.maxProbes); err != nil {
 				return nil, err
 			}
 			portsSet = true
@@ -268,14 +326,15 @@ func parseArgs(args []string, top []int) (*options, error) {
 	}
 	if !portsSet {
 		if len(top) == 0 {
-			return nil, fmt.Errorf("no port list: give the ports with -p (at most %d connections per run)", maxProbes)
+			return nil, fmt.Errorf("no port list: give the ports with -p (at most %d connections per run; override with %s)", cfg.maxProbes, envMaxProbes)
 		}
 		o.ports = append([]int(nil), top...)
 		sort.Ints(o.ports)
 	}
 	o.targets = dedupe(o.targets)
-	if n := len(o.targets) * len(o.ports); n > maxProbes {
-		return nil, fmt.Errorf("the scan would open %d connections through the task proxy; the limit is %d per run: scan fewer ports or targets per run", n, maxProbes)
+	// Divide before comparing to avoid integer overflow on large target/port lists.
+	if len(o.ports) > 0 && len(o.targets) > cfg.maxProbes/len(o.ports) {
+		return nil, fmt.Errorf("the scan would open %d connections through the task proxy; the limit is %d per run (%s): scan fewer ports or targets per run, or raise %s", len(o.targets)*len(o.ports), cfg.maxProbes, envMaxProbes, envMaxProbes)
 	}
 	return o, nil
 }
@@ -315,6 +374,10 @@ func checkTarget(t string) error {
 }
 
 func parsePorts(spec string) ([]int, error) {
+	return parsePortsWithLimit(spec, defaultMaxProbes)
+}
+
+func parsePortsWithLimit(spec string, limit int) ([]int, error) {
 	seen := map[int]bool{}
 	var out []int
 	for _, part := range strings.Split(spec, ",") {
@@ -339,8 +402,8 @@ func parsePorts(spec string) ([]int, error) {
 		if err1 != nil || err2 != nil || a < 1 || b > 65535 || a > b {
 			return nil, fmt.Errorf("invalid port spec %q: use numbers and ranges such as 22,80,8000-8100", part)
 		}
-		if b-a >= maxProbes {
-			return nil, fmt.Errorf("port range %q is more than %d ports; the limit is %d connections per run", part, maxProbes, maxProbes)
+		if b-a >= limit {
+			return nil, fmt.Errorf("port range %q is more than %d ports; the limit is %d connections per run (%s)", part, limit, limit, envMaxProbes)
 		}
 		for p := a; p <= b; p++ {
 			if !seen[p] {
@@ -414,28 +477,33 @@ func proxyAddr(getenv func(string) string) (string, error) {
 	return net.JoinHostPort(u.Hostname(), port), nil
 }
 
-func scan(parent context.Context, proxy string, o *options) []result {
-	var jobs []result
+func scan(parent context.Context, proxy string, o *options, budget time.Duration) []result {
+	jobs := make([]result, 0, len(o.targets)*len(o.ports))
 	for _, t := range o.targets {
 		for _, p := range o.ports {
 			jobs = append(jobs, result{target: t, port: p, state: stateUnknown, reason: reasonNotScanned})
 		}
 	}
-	ctx, cancel := context.WithTimeout(parent, scanBudget)
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	var interval time.Duration
 	if o.maxRate > 0 {
 		interval = time.Duration(float64(time.Second) / o.maxRate)
 	}
+	// Share one semaphore and WaitGroup across the whole port list: draining
+	// between fixed batches would stall inFlight-1 idle slots for up to
+	// probeTimeout whenever a single port in a batch is filtered.
 	sem := make(chan struct{}, o.inFlight)
 	var wg sync.WaitGroup
 	next := time.Now()
 	for i := range jobs {
 		if interval > 0 {
 			if d := time.Until(next); d > 0 {
+				timer := time.NewTimer(d)
 				select {
-				case <-time.After(d):
+				case <-timer.C:
 				case <-ctx.Done():
+					timer.Stop()
 				}
 			}
 			next = time.Now().Add(interval)
@@ -605,10 +673,10 @@ const inconclusiveNote = "INCONCLUSIVE: these ports got no connection through th
 func renderNormal(proxy string, o *options, results []result, services map[int]string, took time.Duration, reachedProxy bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Starting nmap (ARTEX task-proxy TCP connect scan) through the task proxy %s\n", proxy)
-	hostsOpen, unscanned := 0, false
+	hostsOpen, totalProbed, totalUnscanned := 0, 0, 0
 	for _, t := range o.targets {
 		var open, closed, unknown []result
-		probedUnknown := 0
+		probedUnknown, hostUnscanned := 0, 0
 		for _, r := range results {
 			if r.target != t {
 				continue
@@ -616,12 +684,18 @@ func renderNormal(proxy string, o *options, results []result, services map[int]s
 			switch r.state {
 			case stateOpen:
 				open = append(open, r)
+				totalProbed++
 			case stateClosed:
 				closed = append(closed, r)
+				totalProbed++
 			default:
 				unknown = append(unknown, r)
-				if r.reason != reasonNotScanned && r.reason != reasonTimeLimit {
+				if r.reason == reasonNotScanned || r.reason == reasonTimeLimit {
+					hostUnscanned++
+					totalUnscanned++
+				} else {
 					probedUnknown++
+					totalProbed++
 				}
 			}
 		}
@@ -665,7 +739,6 @@ func renderNormal(proxy string, o *options, results []result, services map[int]s
 			fmt.Fprintf(&b, "%d port(s) %s\n", probedUnknown, inconclusiveNote)
 		}
 		if note := unscannedNote(o.cutOff, t, results); note != "" {
-			unscanned = true
 			b.WriteString(note)
 		}
 		switch {
@@ -673,6 +746,10 @@ func renderNormal(proxy string, o *options, results []result, services map[int]s
 			hostsOpen++
 		case len(closed) > 0 && len(unknown) == 0:
 			fmt.Fprintf(&b, "No scanned port of %s was open: the host was reached through the task proxy and refused every scanned port, so those ports are closed.\n", t)
+		case len(closed) > 0 && hostUnscanned > 0 && probedUnknown > 0:
+			fmt.Fprintf(&b, "No scanned port of %s was open: the host was reached through the task proxy and refused %d scanned port(s), so those ports are closed; %d port(s) were not scanned, and %d probed port(s) stay inconclusive.\n", t, len(closed), hostUnscanned, probedUnknown)
+		case len(closed) > 0 && hostUnscanned > 0:
+			fmt.Fprintf(&b, "No scanned port of %s was open: the host was reached through the task proxy and refused %d scanned port(s), so those ports are closed; %d port(s) were not scanned.\n", t, len(closed), hostUnscanned)
 		case len(closed) > 0:
 			fmt.Fprintf(&b, "No scanned port of %s was open: the host was reached through the task proxy and refused %d scanned port(s), so those ports are closed; the rest stay inconclusive.\n", t, len(closed))
 		default:
@@ -683,11 +760,14 @@ func renderNormal(proxy string, o *options, results []result, services map[int]s
 	if !reachedProxy {
 		fmt.Fprintf(&b, "The task proxy %s was not reached: no target was reached and the whole scan is INCONCLUSIVE. %s\n", proxy, bypassNote)
 	}
+	totalProbes := totalProbed + totalUnscanned
 	end := "Scan done"
-	if unscanned {
+	coverage := fmt.Sprintf("%d/%d probed", totalProbed, totalProbes)
+	if totalUnscanned > 0 {
 		end = "Scan INCOMPLETE"
+		coverage = fmt.Sprintf("%d/%d probed, %d not scanned", totalProbed, totalProbes, totalUnscanned)
 	}
-	fmt.Fprintf(&b, "%s: %d address(es), %d with an open port, %d port(s) each, in %.2f seconds\n", end, len(o.targets), hostsOpen, len(o.ports), took.Seconds())
+	fmt.Fprintf(&b, "%s: %d address(es), %d with an open port, %d port(s) each (%s), in %.2f seconds\n", end, len(o.targets), hostsOpen, len(o.ports), coverage, took.Seconds())
 	return b.String()
 }
 
@@ -723,16 +803,36 @@ type xHost struct {
 	Ports     []xPort     `xml:"ports>port"`
 }
 
+type xFinished struct {
+	Exit     string `xml:"exit,attr"`
+	ErrorMsg string `xml:"errormsg,attr,omitempty"`
+	Summary  string `xml:"summary,attr"`
+}
+
+type xHostsStat struct {
+	Up    int `xml:"up,attr"`
+	Down  int `xml:"down,attr"`
+	Total int `xml:"total,attr"`
+}
+
+type xRunStats struct {
+	Finished xFinished  `xml:"finished"`
+	Hosts    xHostsStat `xml:"hosts"`
+}
+
 type xRun struct {
 	XMLName  xml.Name `xml:"nmaprun"`
 	Scanner  string   `xml:"scanner,attr"`
 	Args     string   `xml:"args,attr"`
 	Version  string   `xml:"version,attr"`
 	ScanInfo struct {
-		Type     string `xml:"type,attr"`
-		Protocol string `xml:"protocol,attr"`
+		Type        string `xml:"type,attr"`
+		Protocol    string `xml:"protocol,attr"`
+		NumServices int    `xml:"numservices,attr"`
+		Services    string `xml:"services,attr,omitempty"`
 	} `xml:"scaninfo"`
-	Hosts []xHost `xml:"host"`
+	Hosts    []xHost   `xml:"host"`
+	RunStats xRunStats `xml:"runstats"`
 }
 
 // renderXML writes nmap-style XML that ingest_scan_output reads. A host is
@@ -741,9 +841,16 @@ type xRun struct {
 // with its closed-port evidence. A host with only inconclusive ports
 // carries status "unknown", so ingestion records no "0 open ports" fact
 // for it. A host name target has no address: the proxy resolved it.
-func renderXML(o *options, results []result, services map[int]string) []byte {
+// <scaninfo> and <runstats> use standard nmap attributes (omitting volatile
+// timestamps) to record exact requested vs probed coverage deterministically.
+func renderXML(o *options, results []result, services map[int]string, reachedProxy bool) []byte {
 	run := xRun{Scanner: "artex-nmap", Args: strings.Join(append([]string{"nmap"}, o.args...), " "), Version: "task-proxy-connect"}
 	run.ScanInfo.Type, run.ScanInfo.Protocol = "connect", "tcp"
+	run.ScanInfo.NumServices = len(o.ports)
+	if spec := portSpec(o.ports); len(spec) <= xmlServicesAttrMax {
+		run.ScanInfo.Services = spec
+	}
+	hostsUp, probed, unscanned := 0, 0, 0
 	for _, t := range o.targets {
 		h := xHost{Status: xState{State: "unknown", Reason: "no-port-reached"}}
 		if a, err := netip.ParseAddr(t); err == nil {
@@ -761,6 +868,11 @@ func renderXML(o *options, results []result, services map[int]string) []byte {
 			}
 			p := xPort{Protocol: "tcp", PortID: r.port, State: xState{State: r.state, Reason: r.reason}}
 			p.Service.Name, p.Service.Method = serviceName(services, r.port), "table"
+			if r.reason == reasonNotScanned || r.reason == reasonTimeLimit {
+				unscanned++
+			} else {
+				probed++
+			}
 			if r.state == stateOpen {
 				h.Status = xState{State: "up", Reason: "proxy-connect"}
 			} else if r.state == stateClosed && h.Status.State != "up" {
@@ -768,8 +880,36 @@ func renderXML(o *options, results []result, services map[int]string) []byte {
 			}
 			h.Ports = append(h.Ports, p)
 		}
+		if h.Status.State == "up" {
+			hostsUp++
+		}
 		run.Hosts = append(run.Hosts, h)
 	}
+	totalProbes := probed + unscanned
+	switch {
+	case unscanned > 0:
+		errMsg := fmt.Sprintf("The run %s before it had an answer for %d port(s).", o.cutOff, unscanned)
+		if !reachedProxy {
+			errMsg += " The task proxy was not reached."
+		}
+		run.RunStats.Finished = xFinished{
+			Exit:     "error",
+			ErrorMsg: errMsg,
+			Summary:  fmt.Sprintf("incomplete: %d/%d probe(s) finished (%d requested port(s) x %d target(s)); %d not scanned", probed, totalProbes, len(o.ports), len(o.targets), unscanned),
+		}
+	case !reachedProxy:
+		run.RunStats.Finished = xFinished{
+			Exit:     "error",
+			ErrorMsg: "The task proxy was not reached; the result is INCONCLUSIVE.",
+			Summary:  fmt.Sprintf("inconclusive: task proxy not reached (0/%d probe(s) reached proxy; %d requested port(s) x %d target(s))", totalProbes, len(o.ports), len(o.targets)),
+		}
+	default:
+		run.RunStats.Finished = xFinished{
+			Exit:    "success",
+			Summary: fmt.Sprintf("complete: %d/%d probe(s) finished (%d requested port(s) x %d target(s)); 0 not scanned", probed, totalProbes, len(o.ports), len(o.targets)),
+		}
+	}
+	run.RunStats.Hosts = xHostsStat{Up: hostsUp, Down: 0, Total: len(o.targets)}
 	raw, _ := xml.MarshalIndent(run, "", " ")
 	return append(append([]byte(xml.Header), raw...), '\n')
 }
